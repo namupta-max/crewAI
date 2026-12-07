@@ -1,8 +1,10 @@
 """Guardrail that approves a task output from a typed predicate decision.
 
 The guardrail asks one predicate question about the output through a
-:class:`PredicateDecider` (for example an OpenAI Decisions adapter) and passes
-only when the returned probability meets a caller-configured threshold.
+:class:`PredicateDecider` and passes only when the returned probability meets
+a caller-configured threshold. A native OpenAI ``LLM`` can be passed as the
+decider directly; it is wrapped in :class:`OpenAIDecisionsDecider`, which asks
+the question through the OpenAI Decisions API.
 
 This module deliberately avoids ``from __future__ import annotations``: the
 Task guardrail validator inspects ``__call__``'s return annotation at runtime
@@ -11,24 +13,16 @@ and requires a real ``tuple[bool, Any]``, not a string.
 
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
-
 from crewai.lite_agent_output import LiteAgentOutput
+from crewai.llms.base_llm import BaseLLM
+from crewai.llms.providers.openai.decisions import (
+    Decision,
+    DecisionResponseError,
+    PredicateAnswer,
+    PredicateQuestion,
+    Refusal,
+)
 from crewai.tasks.task_output import TaskOutput
-
-
-class PredicateAnswer(BaseModel):
-    """A typed answer to one predicate question.
-
-    Attributes:
-        name: The question name echoed back by the decider.
-        probability: Estimated probability, from 0 to 1, that the predicate holds.
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    name: str
-    probability: float = Field(ge=0.0, le=1.0)
 
 
 class PredicateAnswerLike(Protocol):
@@ -39,7 +33,7 @@ class PredicateAnswerLike(Protocol):
     """
 
     @property
-    def name(self) -> str:
+    def name(self) -> str | None:
         """The question name echoed back by the decider."""
         ...
 
@@ -67,6 +61,88 @@ class PredicateDecider(Protocol):
         ...
 
 
+class OpenAIDecisionsDecider:
+    """Answer predicate questions with the OpenAI Decisions API.
+
+    Each question is sent through a copy of ``llm`` switched to
+    ``api="decisions"``, so the caller's LLM is left unchanged. The copy shares
+    the original's client and token counters, so usage still counts toward
+    ``llm``.
+
+    Args:
+        llm: A native OpenAI LLM, for example
+            ``LLM(model="gpt-6-luna", provider="openai")``.
+
+    Raises:
+        TypeError: ``llm`` is not a native OpenAI LLM.
+    """
+
+    def __init__(self, llm: BaseLLM) -> None:
+        from crewai.llms.providers.openai.completion import OpenAICompletion
+
+        if not isinstance(llm, OpenAICompletion):
+            raise TypeError(
+                "OpenAIDecisionsDecider needs a native OpenAI LLM, such as "
+                'LLM(model=..., provider="openai"), '
+                f"got {type(llm).__name__}"
+            )
+        self.llm = llm
+
+    def predicate(
+        self, input: str, *, name: str, instructions: str
+    ) -> PredicateAnswer | None:
+        """Ask one predicate question about ``input``.
+
+        Returns:
+            The predicate answer, or None when the model refused or returned
+            no answer.
+
+        Raises:
+            ValueError: ``input`` is blank, so there is nothing to evaluate.
+            DecisionResponseError: The response holds something other than one
+                predicate answer, or could not be parsed.
+        """
+        if not input.strip():
+            raise ValueError("there is no output to evaluate")
+        decisions_llm = self.llm.model_copy(
+            update={
+                "api": "decisions",
+                "questions": [PredicateQuestion(name=name, instructions=instructions)],
+                "decision_input": input,
+                "stream": False,
+            }
+        )
+        decision = decisions_llm.call(input)
+        if not isinstance(decision, Decision):
+            raise DecisionResponseError(
+                f"Expected a Decision, got {type(decision).__name__}."
+            )
+        if len(decision.answers) > 1:
+            raise DecisionResponseError(
+                f"Expected 1 answer, got {len(decision.answers)}."
+            )
+        answer = decision.answers[0] if decision.answers else None
+        if answer is None or isinstance(answer, Refusal):
+            return None
+        if not isinstance(answer, PredicateAnswer):
+            raise DecisionResponseError(
+                f"Expected a predicate answer, got a {answer.type!r} answer."
+            )
+        return answer
+
+
+def _as_decider(decider: PredicateDecider | BaseLLM) -> PredicateDecider:
+    """Wrap an LLM in :class:`OpenAIDecisionsDecider`; pass a decider through."""
+    if isinstance(decider, BaseLLM):
+        return OpenAIDecisionsDecider(decider)
+    if not callable(getattr(decider, "predicate", None)):
+        raise TypeError(
+            "decider must be a native OpenAI LLM or an object with a "
+            f"predicate() method, got {type(decider).__name__}"
+        )
+    return decider
+
+
 def _is_unit_probability(value: object) -> bool:
     """Whether value is a real, finite number in [0, 1] (bools excluded).
 
@@ -88,7 +164,8 @@ class DecisionGuardrail:
 
     Args:
         instructions: The condition the output must satisfy.
-        decider: The adapter that answers the predicate question.
+        decider: The adapter that answers the predicate question, or a native
+            OpenAI LLM, which is wrapped in :class:`OpenAIDecisionsDecider`.
         threshold: Minimum probability, from 0 to 1, required to pass. An answer
             exactly at the threshold passes.
         name: The question name sent to and expected back from the decider.
@@ -100,7 +177,7 @@ class DecisionGuardrail:
     Example:
         >>> guardrail = DecisionGuardrail(
         ...     "The summary cites at least one source",
-        ...     decider=my_decisions_adapter,
+        ...     decider=LLM(model="gpt-6-luna", provider="openai"),
         ...     threshold=0.8,
         ... )
         >>> task = Task(..., guardrail=guardrail)
@@ -109,7 +186,7 @@ class DecisionGuardrail:
     def __init__(
         self,
         instructions: str,
-        decider: PredicateDecider,
+        decider: PredicateDecider | BaseLLM,
         *,
         threshold: float,
         name: str = "task_output_check",
@@ -124,7 +201,7 @@ class DecisionGuardrail:
             )
 
         self.instructions = instructions
-        self.decider = decider
+        self.decider = _as_decider(decider)
         self.threshold = float(threshold)
         self.name = name
         self.last_answer: PredicateAnswerLike | None = None
@@ -171,7 +248,10 @@ class DecisionGuardrail:
             return False, f"Decision guardrail could not evaluate the output: {e!s}"
 
         if answer is None:
-            return False, f"No decision was returned for predicate {self.name!r}."
+            return False, (
+                f"No decision was returned for predicate {self.name!r} "
+                "(the answer was missing or refused)."
+            )
         reason = self._invalid_answer_reason(answer)
         if reason is not None:
             return False, reason

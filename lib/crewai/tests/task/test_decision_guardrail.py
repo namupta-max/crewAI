@@ -14,9 +14,14 @@ from crewai.events.types.llm_guardrail_events import (
     LLMGuardrailCompletedEvent,
     LLMGuardrailStartedEvent,
 )
-from crewai.hooks.dispatch import HookAborted
+from crewai.hooks import InterceptionPoint
+from crewai.hooks.dispatch import HookAborted, register_scoped, scoped_hooks
+from crewai.llm import LLM
+from crewai.llms.base_llm import BaseLLM
+from crewai.llms.providers.openai.completion import OpenAICompletion
+from crewai.llms.providers.openai.decisions import PredicateAnswer
 from crewai.task import Task
-from crewai.tasks.decision_guardrail import DecisionGuardrail, PredicateAnswer
+from crewai.tasks.decision_guardrail import DecisionGuardrail, OpenAIDecisionsDecider
 from crewai.tasks.task_output import TaskOutput
 from crewai.utilities.guardrail import process_guardrail
 
@@ -316,3 +321,241 @@ async def test_async_task_with_decision_guardrail(mock_execute: AsyncMock) -> No
 
     assert result.raw == "Hello there"
     assert len(decider.calls) == 1
+
+
+# --- A native OpenAI LLM as the decider (Decisions API) ---------------------
+
+
+def predicate_payload(*answers: dict[str, Any]) -> dict[str, Any]:
+    """A Decisions response holding these answers."""
+    return {
+        "model": "gpt-6-luna",
+        "answers": list(answers),
+        "usage": {"input_tokens": 172, "output_tokens": 0, "total_tokens": 172},
+    }
+
+
+def predicate(probability: float, name: str = "task_output_check") -> dict[str, Any]:
+    return {"type": "predicate", "name": name, "probability": probability}
+
+
+class FakeOpenAIClient:
+    """Stands in for ``OpenAI``. It only has ``post``, so any other use fails.
+
+    Payloads are returned in order; the last one repeats.
+    """
+
+    def __init__(self, *payloads: object) -> None:
+        self.payloads = list(payloads)
+        self.requests: list[tuple[str, dict[str, Any]]] = []
+
+    def post(self, path: str, *, body: dict[str, Any], cast_to: object) -> object:
+        self.requests.append((path, body))
+        return self.payloads.pop(0) if len(self.payloads) > 1 else self.payloads[0]
+
+
+@pytest.fixture
+def openai_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+
+def openai_llm(*payloads: object) -> tuple[OpenAICompletion, FakeOpenAIClient]:
+    client = FakeOpenAIClient(*payloads)
+    llm = OpenAICompletion(model="gpt-6-luna")
+    llm._client = client
+    return llm, client
+
+
+def llm_guardrail(
+    *payloads: object,
+) -> tuple[DecisionGuardrail, OpenAICompletion, FakeOpenAIClient]:
+    llm, client = openai_llm(*payloads)
+    return DecisionGuardrail(INSTRUCTIONS, decider=llm, threshold=0.8), llm, client
+
+
+@pytest.mark.usefixtures("openai_key")
+class TestOpenAIDecider:
+    def test_llm_factory_result_is_accepted_as_the_decider(self):
+        llm = LLM(model="gpt-6-luna", provider="openai")
+
+        guardrail = DecisionGuardrail(INSTRUCTIONS, decider=llm, threshold=0.8)
+
+        assert isinstance(guardrail.decider, OpenAIDecisionsDecider)
+        assert guardrail.decider.llm is llm
+
+    def test_sends_one_predicate_question_about_the_output(self, task_output):
+        guardrail, _, client = llm_guardrail(predicate_payload(predicate(0.92)))
+
+        guardrail(task_output)
+
+        assert client.requests == [
+            (
+                "/decisions",
+                {
+                    "model": "gpt-6-luna",
+                    "input": "Hello there",
+                    "questions": [
+                        {
+                            "type": "predicate",
+                            "name": "task_output_check",
+                            "instructions": INSTRUCTIONS,
+                        }
+                    ],
+                },
+            )
+        ]
+
+    def test_passes_at_or_above_threshold(self, task_output):
+        guardrail, _, _ = llm_guardrail(predicate_payload(predicate(0.8)))
+
+        assert guardrail(task_output) == (True, "Hello there")
+        assert guardrail.last_answer == PredicateAnswer(
+            name="task_output_check", probability=0.8
+        )
+
+    def test_fails_below_threshold(self, task_output):
+        guardrail, _, _ = llm_guardrail(predicate_payload(predicate(0.31)))
+
+        success, message = guardrail(task_output)
+
+        assert success is False
+        assert "probability 0.310 < required 0.800" in message
+
+    def test_leaves_the_callers_llm_unchanged(self, task_output):
+        guardrail, llm, _ = llm_guardrail(predicate_payload(predicate(0.9)))
+
+        guardrail(task_output)
+
+        assert llm.api == "completions"
+        assert llm.questions is None
+        assert llm.decision_input is None
+
+    def test_token_usage_counts_toward_the_callers_llm(self, task_output):
+        guardrail, llm, _ = llm_guardrail(predicate_payload(predicate(0.9)))
+
+        guardrail(task_output)
+        guardrail(task_output)
+
+        usage = llm.get_token_usage_summary()
+        assert usage.prompt_tokens == 344
+        assert usage.successful_requests == 2
+
+    def test_a_refusal_fails_closed(self, task_output):
+        refusal = {"type": "refusal", "name": "task_output_check"}
+        guardrail, _, _ = llm_guardrail(predicate_payload(refusal))
+
+        success, message = guardrail(task_output)
+
+        assert success is False
+        assert "missing or refused" in message
+        assert guardrail.last_answer is None
+
+    def test_a_missing_answer_fails_closed(self, task_output):
+        guardrail, _, _ = llm_guardrail(predicate_payload())
+
+        success, message = guardrail(task_output)
+
+        assert success is False
+        assert "missing or refused" in message
+
+    def test_a_non_predicate_answer_fails_closed(self, task_output):
+        choice = {
+            "type": "choice",
+            "name": "task_output_check",
+            "choice": "yes",
+            "probabilities": [
+                {"value": "yes", "probability": 0.99},
+                {"value": "no", "probability": 0.01},
+            ],
+            "confidence": 0.99,
+        }
+        guardrail, _, _ = llm_guardrail(predicate_payload(choice))
+
+        success, message = guardrail(task_output)
+
+        assert success is False
+        assert "Expected a predicate answer, got a 'choice' answer" in message
+
+    def test_more_than_one_answer_fails_closed(self, task_output):
+        guardrail, _, _ = llm_guardrail(
+            predicate_payload(predicate(0.9), predicate(0.9, name="extra"))
+        )
+
+        success, message = guardrail(task_output)
+
+        assert success is False
+        assert "Expected 1 answer, got 2" in message
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            predicate_payload(predicate(1.5)),
+            predicate_payload({"type": "mystery", "name": "task_output_check"}),
+            {"model": "gpt-6-luna"},
+            "not json",
+        ],
+        ids=[
+            "probability-out-of-range",
+            "unknown-answer-type",
+            "no-answers",
+            "not-an-object",
+        ],
+    )
+    def test_an_unparseable_response_fails_closed(self, task_output, payload):
+        guardrail, _, _ = llm_guardrail(payload)
+
+        success, message = guardrail(task_output)
+
+        assert success is False
+        assert message.startswith("Decision guardrail could not evaluate the output")
+
+    @pytest.mark.parametrize("raw", ["", "   \n"])
+    def test_a_blank_output_fails_closed_without_a_request(self, raw):
+        guardrail, _, client = llm_guardrail(predicate_payload(predicate(1.0)))
+        output = TaskOutput(description="Greet", raw=raw, agent="Greeter")
+
+        success, message = guardrail(output)
+
+        assert success is False
+        assert "no output to evaluate" in message
+        assert client.requests == []
+
+    def test_a_hook_abort_on_the_decisions_call_propagates(self, task_output):
+        guardrail, _, client = llm_guardrail(predicate_payload(predicate(1.0)))
+
+        def deny(_ctx: Any) -> None:
+            raise HookAborted(reason="decisions denied by policy")
+
+        with scoped_hooks():
+            register_scoped(InterceptionPoint.PRE_MODEL_CALL, deny)
+            with pytest.raises(HookAborted, match="decisions denied by policy"):
+                guardrail(task_output)
+
+        assert client.requests == []
+
+    def test_task_retries_until_the_decision_passes(self):
+        llm, client = openai_llm(
+            predicate_payload(predicate(0.2)), predicate_payload(predicate(0.95))
+        )
+        agent = mock_agent("bad", "good")
+        task = Task(
+            description="Greet",
+            expected_output="A greeting",
+            guardrail=DecisionGuardrail(INSTRUCTIONS, decider=llm, threshold=0.8),
+        )
+
+        result = task.execute_sync(agent=agent)
+
+        assert result.raw == "good"
+        assert task.retry_count == 1
+        assert [body["input"] for _, body in client.requests] == ["bad", "good"]
+
+
+def test_a_non_openai_llm_is_rejected_at_construction():
+    with pytest.raises(TypeError, match="native OpenAI LLM"):
+        DecisionGuardrail(INSTRUCTIONS, decider=Mock(spec=BaseLLM), threshold=0.5)
+
+
+def test_a_decider_without_predicate_is_rejected_at_construction():
+    with pytest.raises(TypeError, match="predicate"):
+        DecisionGuardrail(INSTRUCTIONS, decider=object(), threshold=0.5)
