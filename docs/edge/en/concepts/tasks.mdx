@@ -390,19 +390,11 @@ research_task = Task(
 
 ### Decision-Based Guardrails
 
-A `DecisionGuardrail` asks a decision service (for example, an adapter for the OpenAI Decisions API) one yes/no question about the task output. It accepts the output only if the returned probability meets the threshold you set. It's opt-in: you supply the adapter that answers the question, so CrewAI makes no API calls unless you add one.
+A `DecisionGuardrail` asks one yes/no question about the task output and accepts the output only if the returned probability meets the threshold you set. Pass a native OpenAI LLM as the `decider` and the question goes to the OpenAI Decisions API. It's opt-in: CrewAI makes no API calls unless you add the guardrail.
 
 ```python Code
-from crewai import Task
-from crewai.tasks.decision_guardrail import DecisionGuardrail, PredicateAnswer
-
-
-class MyDecider:
-    """Any object with this `predicate` method works, e.g. a Decisions API adapter."""
-
-    def predicate(self, input: str, *, name: str, instructions: str) -> PredicateAnswer | None:
-        probability = ...  # ask your decision service about `input`
-        return PredicateAnswer(name=name, probability=probability)
+from crewai import LLM, Task
+from crewai.tasks.decision_guardrail import DecisionGuardrail
 
 
 summary_task = Task(
@@ -411,9 +403,32 @@ summary_task = Task(
     agent=writer_agent,
     guardrail=DecisionGuardrail(
         "The summary cites at least one source",
-        decider=MyDecider(),
+        decider=LLM(model="gpt-6-luna", provider="openai"),
         threshold=0.8,
     ),
+)
+```
+
+Your LLM is not changed: each check runs on a copy of it switched to `api="decisions"`, and the tokens it uses count toward your LLM.
+
+To use another decision service, pass any object with a `predicate` method instead:
+
+```python Code
+from crewai.llms.providers.openai.decisions import PredicateAnswer
+
+
+class MyDecider:
+    """Any object with this `predicate` method works."""
+
+    def predicate(self, input: str, *, name: str, instructions: str) -> PredicateAnswer | None:
+        probability = ...  # ask your decision service about `input`
+        return PredicateAnswer(name=name, probability=probability)
+
+
+guardrail = DecisionGuardrail(
+    "The summary cites at least one source",
+    decider=MyDecider(),
+    threshold=0.8,
 )
 ```
 
@@ -421,7 +436,7 @@ The decision guardrail:
 
 1. Returns `(True, output)` with the original output unchanged when the probability is at least the threshold. A probability exactly equal to the threshold passes.
 2. Returns `(False, feedback)` naming the probability and threshold otherwise, so the agent retries as with any guardrail.
-3. Fails closed: a missing answer, an answer for a different question, an invalid probability, or an error from the decider rejects the output instead of approving it.
+3. Fails closed: a missing or refused answer, an answer for a different question, an invalid probability, or an error from the decider rejects the output instead of approving it. With an OpenAI LLM, a non-predicate answer or an empty task output is rejected too.
 
 The threshold must be a number between 0 and 1. The most recent valid answer is available as `guardrail.last_answer`.
 

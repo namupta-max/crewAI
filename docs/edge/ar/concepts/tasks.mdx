@@ -474,19 +474,11 @@ research_task = Task(
 
 ### الحراس القائمون على القرارات
 
-يطرح `DecisionGuardrail` سؤالاً واحدًا بنعم أو لا حول مخرجات المهمة على خدمة قرارات (مثل مُحوّل لـ OpenAI Decisions API)، ولا يقبل المخرجات إلا إذا بلغ الاحتمال المُعاد العتبة التي تحددها. هذه الميزة اختيارية: أنت من يوفر المُحوّل الذي يجيب عن السؤال، لذا لا يجري CrewAI أي استدعاءات API ما لم تضف واحدًا.
+يطرح `DecisionGuardrail` سؤالاً واحدًا بنعم أو لا حول مخرجات المهمة، ولا يقبل المخرجات إلا إذا بلغ الاحتمال المُعاد العتبة التي تحددها. مرِّر LLM أصليًا من OpenAI بوصفه `decider` ليُرسَل السؤال إلى OpenAI Decisions API. هذه الميزة اختيارية: لا يجري CrewAI أي استدعاءات API ما لم تضف الحارس.
 
 ```python Code
-from crewai import Task
-from crewai.tasks.decision_guardrail import DecisionGuardrail, PredicateAnswer
-
-
-class MyDecider:
-    """Any object with this `predicate` method works, e.g. a Decisions API adapter."""
-
-    def predicate(self, input: str, *, name: str, instructions: str) -> PredicateAnswer | None:
-        probability = ...  # ask your decision service about `input`
-        return PredicateAnswer(name=name, probability=probability)
+from crewai import LLM, Task
+from crewai.tasks.decision_guardrail import DecisionGuardrail
 
 
 summary_task = Task(
@@ -495,9 +487,32 @@ summary_task = Task(
     agent=writer_agent,
     guardrail=DecisionGuardrail(
         "The summary cites at least one source",
-        decider=MyDecider(),
+        decider=LLM(model="gpt-6-luna", provider="openai"),
         threshold=0.8,
     ),
+)
+```
+
+لا يتغير الـ LLM الخاص بك: يُجرى كل فحص على نسخة منه مُحوَّلة إلى `api="decisions"`، وتُحتسب الرموز (tokens) التي تستهلكها ضمن استخدام الـ LLM الخاص بك.
+
+لاستخدام خدمة قرارات أخرى، مرِّر بدلاً من ذلك أي كائن يحتوي على دالة `predicate`:
+
+```python Code
+from crewai.llms.providers.openai.decisions import PredicateAnswer
+
+
+class MyDecider:
+    """Any object with this `predicate` method works."""
+
+    def predicate(self, input: str, *, name: str, instructions: str) -> PredicateAnswer | None:
+        probability = ...  # ask your decision service about `input`
+        return PredicateAnswer(name=name, probability=probability)
+
+
+guardrail = DecisionGuardrail(
+    "The summary cites at least one source",
+    decider=MyDecider(),
+    threshold=0.8,
 )
 ```
 
@@ -505,7 +520,7 @@ summary_task = Task(
 
 1. إعادة `(True, output)` مع المخرجات الأصلية دون تغيير عندما يكون الاحتمال مساويًا للعتبة أو أكبر منها. الاحتمال المساوي للعتبة تمامًا يُقبل.
 2. إعادة `(False, feedback)` مع ذكر الاحتمال والعتبة في غير ذلك، فيعيد الوكيل المحاولة كما هو الحال مع أي حارس.
-3. الرفض عند الشك: الإجابة المفقودة، أو الإجابة عن سؤال مختلف، أو الاحتمال غير الصالح، أو أي خطأ من المُقرِّر، كلها ترفض المخرجات بدلاً من قبولها.
+3. الرفض عند الشك: الإجابة المفقودة أو المرفوضة، أو الإجابة عن سؤال مختلف، أو الاحتمال غير الصالح، أو أي خطأ من المُقرِّر، كلها ترفض المخرجات بدلاً من قبولها. ومع LLM من OpenAI، تُرفض أيضًا الإجابة التي ليست من نوع predicate والمخرجات الفارغة.
 
 يجب أن تكون العتبة رقمًا بين 0 و1. وتتوفر آخر إجابة صالحة عبر `guardrail.last_answer`.
 
